@@ -122,6 +122,7 @@ export const api = {
 
   /* 剧集批量下载（Rust 侧 src-tauri/src/download.rs） */
   downloadEpisodes: (req: DownloadRequest) => call<DownloadSummary>("episode_download", { req }),
+  downloadScan: (req: DownloadScanRequest) => call<DownloadScan>("download_scan", { req }),
   downloadCancel: () => call<boolean>("download_cancel"),
   downloadFfmpeg: () => call<FfmpegInfo>("download_ffmpeg"),
   downloadDefaultDir: () => call<string>("download_default_dir"),
@@ -151,6 +152,11 @@ export type DownloadRequest = {
 
 export type DownloadPhase =
   | "start" | "ep_start" | "progress" | "ep_done" | "ep_skip" | "ep_error" | "done" | "cancelled";
+
+/** 扫下载目录里已有的集。判定按文件名里的集号宽松匹配（E03 / 第03集 / S01E03 都认）。 */
+export type DownloadScanRequest = { id: number; title: string; dir: string };
+export type DownloadScanHit = { ep: number; path: string; name: string; bytes: number };
+export type DownloadScan = { dir: string; exists: boolean; hits: DownloadScanHit[] };
 
 export type DownloadProgress = {
   phase: DownloadPhase;

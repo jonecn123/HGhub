@@ -2,12 +2,13 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   DOWNLOAD_EVENT, api, fmtBytes,
-  type DownloadNaming, type DownloadProgress, type DownloadRequest, type DownloadSummary, type FfmpegInfo,
+  type DownloadNaming, type DownloadProgress, type DownloadRequest, type DownloadScan,
+  type DownloadSummary, type FfmpegInfo,
 } from "../api";
 import type { Episode } from "../types";
 import { useStore } from "../store";
 import { Modal } from "./ui";
-import { ICheck, IClose, IDownload, ISparkF } from "../icons";
+import { ICheck, IChevronDown, IClose, IDownload, IExpand, ISparkF } from "../icons";
 
 const DIR_KEY = "hg.download.dir";
 const PREFS_KEY = "hg.download.prefs";
@@ -75,14 +76,28 @@ export function DownloadSheet({ open, onClose, videoId, title, episodes }: {
   const [running, setRunning] = useState(false);
   const [rows, setRows] = useState<Record<number, Row>>({});
   const [summary, setSummary] = useState<DownloadSummary | null>(null);
+  /** 本轮实际下过的集：扫目录后 picked 会缩小，进度列表要靠它才不会被清空 */
+  const [ranEps, setRanEps] = useState<number[]>([]);
+  const [scan, setScan] = useState<DownloadScan | null>(null);
+  const [scanning, setScanning] = useState(false);
+  /** 最小化后不卸载组件，只换成悬浮胶囊渲染：进度状态与事件监听都还在 */
+  const [minimized, setMinimized] = useState(false);
   const alive = useRef(true);
 
   const allEps = useMemo(() => episodes.map((e) => e.ep_num), [episodes]);
   const lo = Math.min(Number(from) || 1, Number(to) || 1);
   const hi = Math.max(Number(from) || 1, Number(to) || 1);
-  const picked = useMemo(
+  const inScope = useMemo(
     () => (scope === "all" ? allEps : allEps.filter((n) => n >= lo && n <= hi)),
     [scope, allEps, lo, hi],
+  );
+  // 目录里已有的集。后端按文件名里的集号宽松匹配，换过命名规则也认得出。
+  const haveSet = useMemo(() => new Set((scan?.hits ?? []).map((h) => h.ep)), [scan]);
+  const haveInScope = useMemo(() => inScope.filter((n) => haveSet.has(n)), [inScope, haveSet]);
+  // overwrite 同时也是「包含已下载的集」开关：两者拆开会出现「勾了要下、后端又跳过」的矛盾
+  const picked = useMemo(
+    () => (prefs.overwrite ? inScope : inScope.filter((n) => !haveSet.has(n))),
+    [inScope, haveSet, prefs.overwrite],
   );
 
   // 打开时补默认目录 / ffmpeg 探测，并把集数区间默认成「全部」的边界。
@@ -92,6 +107,9 @@ export function DownloadSheet({ open, onClose, videoId, title, episodes }: {
     setSummary(null);
     setRows({});
     setScope("all");
+    setMinimized(false);
+    setScan(null);
+    setRanEps([]);
     if (allEps.length) {
       setFrom(String(allEps[0]));
       setTo(String(allEps[allEps.length - 1]));
@@ -141,6 +159,21 @@ export function DownloadSheet({ open, onClose, videoId, title, episodes }: {
     return () => { mounted = false; dispose?.(); };
   }, [open]);
 
+  // 扫下载目录里已有的集：打开弹层、改目录、改剧、以及每轮下载结束后各扫一次。
+  // 目录是手输的，加 350ms 防抖，避免每敲一个字就打一次盘。
+  useEffect(() => {
+    if (!open || !videoId) return;
+    let dropped = false;
+    setScanning(true);
+    const timer = window.setTimeout(() => {
+      api.downloadScan({ id: videoId, title, dir: dir.trim() })
+        .then((res) => { if (!dropped) setScan(res); })
+        .catch(() => { if (!dropped) setScan(null); })
+        .finally(() => { if (!dropped) setScanning(false); });
+    }, 350);
+    return () => { dropped = true; window.clearTimeout(timer); };
+  }, [open, videoId, title, dir, summary]);
+
   const savePrefs = (patch: Partial<Prefs>) => {
     const next = { ...prefs, ...patch };
     setPrefs(next);
@@ -157,6 +190,7 @@ export function DownloadSheet({ open, onClose, videoId, title, episodes }: {
     const init: Record<number, Row> = {};
     for (const ep of picked) init[ep] = { status: "queued", done: 0, total: 0, bytes: 0 };
     setRows(init);
+    setRanEps(picked);
     setSummary(null);
     setRunning(true);
     const req: DownloadRequest = {
@@ -196,6 +230,63 @@ export function DownloadSheet({ open, onClose, videoId, title, episodes }: {
   const doneCount = Object.values(rows).filter((r) => r.status === "done").length;
   const failedCount = Object.values(rows).filter((r) => r.status === "error").length;
   const finished = !running && summary !== null;
+  // 进度列表用「本轮下过的集」：跑完会重扫目录，picked 随之缩小，直接跟着 picked 会把刚下的结果清空
+  const listEps = running || summary ? (ranEps.length ? ranEps : picked) : picked;
+  const runningEp = useMemo(() => {
+    const hit = Object.entries(rows).find(([, r]) => r.status === "running");
+    return hit ? Number(hit[0]) : null;
+  }, [rows]);
+
+  /* ——— 最小化：换成右下角悬浮胶囊，组件不卸载，进度继续收 ——— */
+  if (open && minimized) {
+    const total = listEps.length;
+    const overall = total ? Math.round((doneCount / total) * 100) : 0;
+    const cur = runningEp !== null ? rows[runningEp] : undefined;
+    const curPct = cur && cur.total ? Math.round((cur.done / cur.total) * 100) : 0;
+    const label = running
+      ? runningEp !== null
+        ? `E${String(runningEp).padStart(2, "0")} ${cur?.total ? `${curPct}%` : "取流中…"}`
+        : "准备中…"
+      : summary
+        ? `已下载 ${summary.ok} 集${summary.failed ? ` · 失败 ${summary.failed}` : ""}`
+        : "批量下载";
+    return (
+      <div className="absolute right-3 z-[56]" style={{ bottom: "calc(var(--sab, 16px) + 46px)" }}>
+        <div className="hg-chip-strong rounded-full elev-2 overflow-hidden">
+          <div className="flex items-center gap-1.5 pl-3 pr-1.5 h-10">
+            <button onClick={() => setMinimized(false)} aria-label="展开下载面板"
+              className="flex items-center gap-2 min-w-0 pressable">
+              <IDownload size={14} className={finished ? "text-mint shrink-0" : "text-primary shrink-0"} />
+              <span className="text-[11.5px] font-semibold text-white whitespace-nowrap">{label}</span>
+              {running && <span className="text-[10px] text-white/60 tabular-nums whitespace-nowrap">{doneCount}/{total}</span>}
+            </button>
+            {running ? (
+              <button onClick={cancel} aria-label="取消下载"
+                className="w-7 h-7 rounded-full bg-white/10 grid place-items-center text-white/70 pressable shrink-0">
+                <IClose size={12} />
+              </button>
+            ) : (
+              <>
+                <button onClick={() => setMinimized(false)} aria-label="展开"
+                  className="w-7 h-7 rounded-full bg-white/10 grid place-items-center text-white/70 pressable shrink-0">
+                  <IExpand size={12} />
+                </button>
+                <button onClick={onClose} aria-label="关闭"
+                  className="w-7 h-7 rounded-full bg-white/10 grid place-items-center text-white/70 pressable shrink-0">
+                  <IClose size={12} />
+                </button>
+              </>
+            )}
+          </div>
+          {running && (
+            <div className="h-[3px] bg-white/10">
+              <div className="h-full bg-primary transition-all duration-300" style={{ width: `${overall}%` }} />
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <Modal open={open} onClose={running ? () => toast("任务进行中，请先取消", "info") : onClose} width={520}>
@@ -203,8 +294,12 @@ export function DownloadSheet({ open, onClose, videoId, title, episodes }: {
         <IDownload size={16} className="text-primary" />
         <span className="text-[13.5px] font-bold text-on">批量下载</span>
         <span className="text-[10.5px] text-mut truncate">{title || `剧集 ${videoId}`}</span>
+        <button onClick={() => setMinimized(true)} aria-label="最小化"
+          className="ml-auto w-7 h-7 rounded-full bg-s3 flex items-center justify-center text-mut pressable">
+          <IChevronDown size={14} />
+        </button>
         <button onClick={running ? undefined : onClose} aria-label="关闭"
-          className={`ml-auto w-7 h-7 rounded-full bg-s3 flex items-center justify-center text-mut ${running ? "opacity-40" : "pressable"}`}>
+          className={`w-7 h-7 rounded-full bg-s3 flex items-center justify-center text-mut ${running ? "opacity-40" : "pressable"}`}>
           <IClose size={13} />
         </button>
       </div>
@@ -228,6 +323,32 @@ export function DownloadSheet({ open, onClose, videoId, title, episodes }: {
                 className="w-14 h-7 rounded-(--r-ctl) bg-s4 px-2 text-center text-on outline-none disabled:opacity-50" />
               <span className="text-dim">共 {picked.length} 集</span>
             </div>
+          )}
+        </div>
+
+        {/* 已有剧集检查结果 */}
+        <div className="mt-1.5 text-[10px] leading-relaxed flex items-center gap-1 flex-wrap">
+          {scanning ? (
+            <span className="text-dim">正在检查下载目录里已有的集…</span>
+          ) : !scan ? (
+            <span className="text-dim">未能读取下载目录</span>
+          ) : !scan.exists ? (
+            <span className="text-dim">该剧目录还不存在，选中的集都会下载</span>
+          ) : haveInScope.length ? (
+            prefs.overwrite ? (
+              <span className="text-amber">已勾选「包含已下载」，其中 {haveInScope.length} 集将重新下载并覆盖</span>
+            ) : (
+              <>
+                <span className="text-amber">已跳过 {haveInScope.length} 集（目录里已有）</span>
+                <button onClick={() => reveal(scan.dir || dir)} className="text-primary pressable">查看目录</button>
+                <span className="text-dim truncate max-w-[200px]" title={scan.hits.map((h) => h.name).join("\n")}>
+                  {haveInScope.slice(0, 3).map((ep) => `E${String(ep).padStart(2, "0")}`).join(" ")}
+                  {haveInScope.length > 3 ? " …" : ""}
+                </span>
+              </>
+            )
+          ) : (
+            <span className="text-mint">目录里没有已下载的集</span>
           )}
         </div>
 
@@ -283,7 +404,7 @@ export function DownloadSheet({ open, onClose, videoId, title, episodes }: {
           <label className="flex items-center gap-1.5 cursor-pointer">
             <input type="checkbox" checked={prefs.overwrite} disabled={running}
               onChange={(e) => savePrefs({ overwrite: e.target.checked })} style={{ accentColor: "var(--p-primary)" }} />
-            覆盖已存在的文件
+            包含已下载的集（覆盖同名文件）
           </label>
         </div>
         <div className="mt-1 text-[10px] text-dim leading-relaxed">
@@ -299,13 +420,13 @@ export function DownloadSheet({ open, onClose, videoId, title, episodes }: {
           <div className="mt-4">
             <div className="flex items-center gap-2 mb-1.5">
               <span className="text-[10.5px] font-semibold text-dim">
-                {running ? `下载中 ${doneCount}/${picked.length}` : finished ? `完成 ${summary?.ok ?? 0} · 跳过 ${summary?.skipped ?? 0} · 失败 ${summary?.failed ?? 0}` : ""}
+                {running ? `下载中 ${doneCount}/${listEps.length}` : finished ? `完成 ${summary?.ok ?? 0} · 跳过 ${summary?.skipped ?? 0} · 失败 ${summary?.failed ?? 0}` : ""}
               </span>
               {failedCount > 0 && <span className="text-[10px] text-amber">{failedCount} 集失败</span>}
               <button onClick={() => reveal(summary?.dir || dir)} className="ml-auto text-[10.5px] text-primary pressable">打开文件夹</button>
             </div>
             <div className="rounded-(--r-md) bg-s2/70 divide-y divide-s3/50 max-h-52 overflow-y-auto scroll-y">
-              {picked.map((ep) => {
+              {listEps.map((ep) => {
                 const row = rows[ep];
                 const pct = row && row.total > 0 ? Math.round((row.done / row.total) * 100) : 0;
                 const tone = row?.status === "error" ? "text-amber" : row?.status === "done" ? "text-mint" : "text-mut";
@@ -352,7 +473,11 @@ export function DownloadSheet({ open, onClose, videoId, title, episodes }: {
 
       <div className="flex items-center gap-2 px-4 py-3 border-t border-s3/60">
         <span className="text-[10px] text-dim truncate">
-          {picked.length ? `将下载 ${picked.length} 集` : "没有可下载的剧集"}
+          {picked.length
+            ? `将下载 ${picked.length} 集${haveInScope.length && !prefs.overwrite ? `（跳过已有 ${haveInScope.length} 集）` : ""}`
+            : haveInScope.length && !prefs.overwrite
+              ? `所选集都已下载（${haveInScope.length} 集）`
+              : "没有可下载的剧集"}
         </span>
         {running ? (
           <button onClick={cancel}

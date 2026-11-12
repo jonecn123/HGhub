@@ -169,6 +169,7 @@ pub fn run() {
             api::api_video,
             api::api_play,
             download::episode_download,
+            download::download_scan,
             download::download_cancel,
             download::download_ffmpeg,
             download::download_default_dir,

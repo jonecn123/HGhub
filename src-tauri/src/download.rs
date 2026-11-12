@@ -202,6 +202,248 @@ enum Outcome {
 
 /* ───────────────────────── 命令 ───────────────────────── */
 
+/// 剧名解析：前端传入优先，其次取详情接口的 title，最后退化到「视频{id}」。
+/// 顺带把每集标题收成 map，供 `file_stem` 拼文件名用。
+///
+/// 下载与「扫描已存在」共用这一份，保证扫的目录就是下载会落的目录。
+async fn resolve_show(
+    origin: &str,
+    token: Option<&str>,
+    id: i64,
+    given: &str,
+) -> (String, HashMap<u32, String>) {
+    // 详情只用来补剧名与每集标题；拉不到不算失败，命名会自动退化成不带标题。
+    let detail = edge(
+        origin,
+        "GET",
+        &format!("/api/videos/{id}"),
+        None,
+        token,
+    )
+    .await
+    .ok();
+
+    let show = {
+        let from_req = given.trim();
+        let from_api = detail
+            .as_ref()
+            .and_then(|d| d.get("title"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if !from_req.is_empty() {
+            from_req.to_string()
+        } else if !from_api.is_empty() {
+            from_api.to_string()
+        } else {
+            format!("视频{id}")
+        }
+    };
+
+    let mut ep_titles: HashMap<u32, String> = HashMap::new();
+    if let Some(list) = detail
+        .as_ref()
+        .and_then(|d| d.get("episodes"))
+        .and_then(Value::as_array)
+    {
+        for item in list {
+            let num = item.get("ep_num").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let title = item
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if num > 0 {
+                ep_titles.insert(num, title);
+            }
+        }
+    }
+    (show, ep_titles)
+}
+
+/// 目标根目录：`<基点>/<剧名>`；基点为空的用系统「下载」目录下的 HGhub。
+/// 只算路径不建目录 —— 扫描时要能区分「目录不存在」。
+fn resolve_root(app: &AppHandle, dir: &str, show: &str) -> PathBuf {
+    let raw = dir.trim();
+    let base_dir = if raw.is_empty() {
+        app.path()
+            .download_dir()
+            .unwrap_or_else(|_| std::env::temp_dir())
+            .join("HGhub")
+    } else {
+        PathBuf::from(raw)
+    };
+    base_dir.join(sanitize_part(show))
+}
+
+/* ───────────────────────── 已下载扫描 ───────────────────────── */
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ScanRequest {
+    pub id: i64,
+    #[serde(default)]
+    pub title: String,
+    /// 与下载时的语义一致：目标根目录，空则用系统「下载」目录下的 HGhub
+    #[serde(default)]
+    pub dir: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ScanHit {
+    pub ep: u32,
+    pub path: String,
+    pub name: String,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ScanResult {
+    /// 剧名子目录的绝对路径，前端用它做「打开目录」
+    pub dir: String,
+    /// 目录是否已存在（不存在时 `hits` 必为空）
+    pub exists: bool,
+    pub hits: Vec<ScanHit>,
+}
+
+/// 认得的视频容器。只用于「已下载」判定，不影响下载自身的输出格式。
+const VIDEO_EXT: [&str; 10] = [
+    "mp4", "ts", "mkv", "m4v", "webm", "flv", "avi", "mov", "mpg", "mpeg",
+];
+
+/// 扫一遍剧名子目录，报回「已下载的集」。
+///
+/// 判定故意比下载时那次严格跳过**更宽松**：这里按文件名里的集号匹配，所以换过命名规则、
+/// 站方改过集标题、手动改过文件名都能认出来。下载时的严格同名跳过保留，作为最后一道闸。
+#[tauri::command]
+pub async fn download_scan(
+    app: AppHandle,
+    state: State<'_, Api>,
+    req: ScanRequest,
+) -> Result<ScanResult, String> {
+    if req.id <= 0 {
+        return Err("剧集 ID 无效".into());
+    }
+    let origin = base();
+    let token = state.session.token(&origin);
+    let (show, _) = resolve_show(&origin, token.as_deref(), req.id, &req.title).await;
+    Ok(scan_dir(&resolve_root(&app, &req.dir, &show)))
+}
+
+/// 纯文件系统部分，抽出来便于单测。
+fn scan_dir(root: &Path) -> ScanResult {
+    let mut result = ScanResult {
+        dir: root.to_string_lossy().to_string(),
+        exists: root.is_dir(),
+        hits: Vec::new(),
+    };
+    if !result.exists {
+        return result;
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return result;
+    };
+    // 同一集可能有多份（例如以前封装失败留下的半截 mp4 + 好的 ts），保留体积最大的那份。
+    let mut best: HashMap<u32, ScanHit> = HashMap::new();
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() || meta.len() == 0 {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue; // `.hgdl-*` 临时目录 / 隐藏文件
+        }
+        let Some((stem, ext)) = name.rsplit_once('.') else {
+            continue;
+        };
+        if !VIDEO_EXT.contains(&ext.to_ascii_lowercase().as_str()) {
+            continue;
+        }
+        let Some(ep) = episode_from_name(stem) else {
+            continue;
+        };
+        let hit = ScanHit {
+            ep,
+            path: entry.path().to_string_lossy().to_string(),
+            name: name.clone(),
+            bytes: meta.len(),
+        };
+        // 同一集只留体积最大的那份（先比较再插入，避免 get 的借用和 insert 打架）
+        let keep_old = best
+            .get(&ep)
+            .map(|prev| prev.bytes >= hit.bytes)
+            .unwrap_or(false);
+        if !keep_old {
+            best.insert(ep, hit);
+        }
+    }
+    let mut hits: Vec<ScanHit> = best.into_values().collect();
+    hits.sort_by_key(|h| h.ep);
+    result.hits = hits;
+    result
+}
+
+/// 从文件名猜集号：认 `E03` / `EP03` / `S01E03` / `第03集` / `第3话`。
+///
+/// 取**最后一处**命中，这样剧名里带「E+数字」也不会抢先（如 `EVA-01 - E03` 取 3）。
+fn episode_from_name(stem: &str) -> Option<u32> {
+    let chars: Vec<char> = stem.chars().flat_map(|c| c.to_uppercase()).collect();
+
+    let mut last_ep: Option<u32> = None;
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == 'E' {
+            let mut j = i + 1;
+            if j < chars.len() && chars[j] == 'P' {
+                j += 1;
+            }
+            let start = j;
+            while j < chars.len() && chars[j].is_ascii_digit() && j - start < 4 {
+                j += 1;
+            }
+            if j > start {
+                if let Some(n) = take_number(&chars[start..j]) {
+                    last_ep = Some(n);
+                }
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if last_ep.is_some() {
+        return last_ep;
+    }
+
+    // 中文写法「第03集」「第3话」：同样取最后一处
+    let mut last_cn: Option<u32> = None;
+    let mut k = 0usize;
+    while k < chars.len() {
+        if chars[k] == '第' {
+            let start = k + 1;
+            let mut j = start;
+            while j < chars.len() && chars[j].is_ascii_digit() && j - start < 4 {
+                j += 1;
+            }
+            if j > start {
+                if let Some(n) = take_number(&chars[start..j]) {
+                    last_cn = Some(n);
+                }
+                k = j;
+                continue;
+            }
+        }
+        k += 1;
+    }
+    last_cn
+}
+
+fn take_number(digits: &[char]) -> Option<u32> {
+    let s: String = digits.iter().collect();
+    s.parse::<u32>().ok().filter(|n| *n > 0)
+}
+
 #[tauri::command]
 pub async fn episode_download(
     app: AppHandle,
@@ -229,66 +471,9 @@ pub async fn episode_download(
     let origin = base();
     let token = state.session.token(&origin);
 
-    // 详情只用来补剧名与每集标题；拉不到不算失败，命名会自动退化成不带标题。
-    let detail = edge(
-        &origin,
-        "GET",
-        &format!("/api/videos/{}", req.id),
-        None,
-        token.as_deref(),
-    )
-    .await
-    .ok();
-
-    let show = {
-        let from_req = req.title.trim();
-        let from_api = detail
-            .as_ref()
-            .and_then(|d| d.get("title"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        if !from_req.is_empty() {
-            from_req.to_string()
-        } else if !from_api.is_empty() {
-            from_api.to_string()
-        } else {
-            format!("视频{}", req.id)
-        }
-    };
-
-    let mut ep_titles: HashMap<u32, String> = HashMap::new();
-    if let Some(list) = detail
-        .as_ref()
-        .and_then(|d| d.get("episodes"))
-        .and_then(Value::as_array)
-    {
-        for item in list {
-            let num = item.get("ep_num").and_then(Value::as_u64).unwrap_or(0) as u32;
-            let title = item
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            if num > 0 {
-                ep_titles.insert(num, title);
-            }
-        }
-    }
-
-    let root = {
-        let raw = req.dir.trim();
-        let base_dir = if raw.is_empty() {
-            app.path()
-                .download_dir()
-                .unwrap_or_else(|_| std::env::temp_dir())
-                .join("HGhub")
-        } else {
-            PathBuf::from(raw)
-        };
-        base_dir.join(sanitize_part(&show))
-    };
+    let (show, ep_titles) =
+        resolve_show(&origin, token.as_deref(), req.id, &req.title).await;
+    let root = resolve_root(&app, &req.dir, &show);
     std::fs::create_dir_all(&root).map_err(|e| format!("创建目录失败：{e}"))?;
 
     let ffmpeg = ffmpeg_path();
@@ -594,24 +779,33 @@ async fn download_one(
             })?;
         target
     } else {
+        // 先封装到临时目录里：ffmpeg 中途失败会留下半截文件，直接写最终路径的话，
+        // 残片会被「已下载」判定当成完整剧集，下次永远跳过。
         let from = joined_path.clone();
-        let to = target.clone();
-        let remuxed =
-            tokio::task::spawn_blocking(move || remux_to_mp4(&from, &to)).await;
-        match remuxed {
-            Ok(Ok(())) => target,
-            _ => {
-                // ffmpeg 不可用或封装失败时，宁可给用户一个能播的 .ts，也不要丢结果。
-                let fallback = ctx.root.join(format!("{stem}.ts"));
-                std::fs::rename(&joined_path, &fallback)
-                    .or_else(|_| std::fs::copy(&joined_path, &fallback).map(|_| ()))
-                    .map_err(|e| {
-                        let _ = std::fs::remove_dir_all(&tmp);
-                        format!("保存文件失败：{e}")
-                    })?;
-                note = Some("未能封装为 mp4（ffmpeg 不可用或封装失败），已保留 .ts".into());
-                fallback
-            }
+        let staged = tmp.join("remux.mp4");
+        let staged_for_task = staged.clone();
+        let remuxed = tokio::task::spawn_blocking(move || remux_to_mp4(&from, &staged_for_task))
+            .await;
+        let ok = matches!(remuxed, Ok(Ok(()))) && staged.is_file();
+        if ok {
+            std::fs::rename(&staged, &target)
+                .or_else(|_| std::fs::copy(&staged, &target).map(|_| ()))
+                .map_err(|e| {
+                    let _ = std::fs::remove_dir_all(&tmp);
+                    format!("保存文件失败：{e}")
+                })?;
+            target
+        } else {
+            // ffmpeg 不可用或封装失败时，宁可给用户一个能播的 .ts，也不要丢结果。
+            let fallback = ctx.root.join(format!("{stem}.ts"));
+            std::fs::rename(&joined_path, &fallback)
+                .or_else(|_| std::fs::copy(&joined_path, &fallback).map(|_| ()))
+                .map_err(|e| {
+                    let _ = std::fs::remove_dir_all(&tmp);
+                    format!("保存文件失败：{e}")
+                })?;
+            note = Some("未能封装为 mp4（ffmpeg 不可用或封装失败），已保留 .ts".into());
+            fallback
         }
     };
 
@@ -1225,6 +1419,61 @@ mod tests {
         let out = dir.join("out.bin");
         assert_eq!(concat_segments(&dir, &out).unwrap(), 3);
         assert_eq!(std::fs::read(&out).unwrap(), b"abc");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn episode_number_is_recognised_across_naming_styles() {
+        // 三种命名规则生成的都会命中
+        assert_eq!(episode_from_name("剧名 - E03 - 第三次相遇"), Some(3));
+        assert_eq!(episode_from_name("第03集"), Some(3));
+        assert_eq!(episode_from_name("剧名 S01E03"), Some(3));
+        // 小写 / EP 前缀 / 中文「话」也算
+        assert_eq!(episode_from_name("show - e12"), Some(12));
+        assert_eq!(episode_from_name("show EP07"), Some(7));
+        assert_eq!(episode_from_name("某剧 第8话"), Some(8));
+        // 剧名里带 E+数字时不抢先，取最后一处
+        assert_eq!(episode_from_name("EVA-01 - E05"), Some(5));
+        // 认不出来的不硬猜
+        assert_eq!(episode_from_name("花絮"), None);
+        assert_eq!(episode_from_name("E"), None);
+        assert_eq!(episode_from_name("E00"), None);
+    }
+
+    #[test]
+    fn scan_reports_existing_episodes_and_ignores_junk() {
+        let dir = std::env::temp_dir().join(format!("hgdl-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 换过命名规则的老文件也要认出来
+        std::fs::write(dir.join("剧名 - E01 - 开头.mp4"), b"aaa").unwrap();
+        std::fs::write(dir.join("第02集.ts"), b"bb").unwrap();
+        std::fs::write(dir.join("剧名 S01E03.mp4"), b"c").unwrap();
+        // 这些都不该进结果：空文件、非视频、临时目录、认不出集号
+        std::fs::write(dir.join("剧名 - E04.mp4"), b"").unwrap();
+        std::fs::write(dir.join("剧名 - E05.srt"), b"sub").unwrap();
+        std::fs::write(dir.join("花絮.mp4"), b"extra").unwrap();
+        std::fs::create_dir_all(dir.join(".hgdl-9-6")).unwrap();
+
+        let scan = scan_dir(&dir);
+        assert!(scan.exists);
+        let eps: Vec<u32> = scan.hits.iter().map(|h| h.ep).collect();
+        assert_eq!(eps, vec![1, 2, 3]);
+        assert_eq!(scan.hits[1].name, "第02集.ts");
+
+        // 同一集有多份时保留体积最大的（这里 02 只有一份，造一个更大的 01）
+        std::fs::write(dir.join("剧名 - E01 - 开头.ts"), b"aaaa").unwrap();
+        let scan = scan_dir(&dir);
+        let first = scan.hits.iter().find(|h| h.ep == 1).unwrap();
+        assert_eq!(first.bytes, 4);
+        assert!(first.name.ends_with(".ts"));
+
+        // 目录不存在时不能 panic，也不能当成「已存在」
+        let missing = scan_dir(&dir.join("nope"));
+        assert!(!missing.exists);
+        assert!(missing.hits.is_empty());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
