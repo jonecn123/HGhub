@@ -469,8 +469,8 @@ mod tests {
     #[tokio::test]
     #[ignore = "联网测试：依赖上游实时播放地址，手动用 --ignored 运行"]
     async fn live_play_chain() {
-        use crate::net::edge;
-        let play = edge(
+        use crate::net::api_direct;
+        let play = api_direct(
             &crate::net::base(),
             "GET",
             "/api/videos/117/play?ep=3&page_texts=0",

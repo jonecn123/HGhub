@@ -18,7 +18,7 @@
 //!   无损重封装成 mp4，没装就保留 `.ts`（VLC / PotPlayer / mpv 都能放）。
 
 use crate::api::{play_info, Api};
-use crate::net::{base, edge, fetch_bytes};
+use crate::net::{api_direct, base, fetch_bytes};
 use aes::cipher::{BlockDecrypt, KeyInit};
 use aes::Aes128;
 use once_cell::sync::Lazy;
@@ -213,7 +213,7 @@ async fn resolve_show(
     given: &str,
 ) -> (String, HashMap<u32, String>) {
     // 详情只用来补剧名与每集标题；拉不到不算失败，命名会自动退化成不带标题。
-    let detail = edge(
+    let detail = api_direct(
         origin,
         "GET",
         &format!("/api/videos/{id}"),
