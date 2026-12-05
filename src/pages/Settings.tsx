@@ -4,8 +4,9 @@ import { useStore } from "../store";
 import { Modal, Toggle } from "../components/ui";
 import LinePicker from "../components/LinePicker";
 import ProxyPicker from "../components/ProxyPicker";
+import FollowPanel from "../components/FollowPanel";
 import { copyPlaybackLog, initPlaybackLog, setPlaybackLog, usePlaybackLog } from "../playbackDiagnostics";
-import { IBack, IBoltF, IBroom, IChevR, ICompass, IHeart, IInfo, ILink, ILockF, IMoon, IRefresh, ISettings, ISun, IVolMute } from "../icons";
+import { IBack, IBoltF, IBroom, IChevR, ICompass, IDownload, IHeart, IInfo, ILink, ILockF, IMoon, IRefresh, ISettings, ISparkF, ISun, IVolMute } from "../icons";
 
 /* 独立设置页：线路 / 外观 / 播放 / 本地数据 / 清理缓存 / 网络诊断 / 关于
    入口：Windows 侧栏「设置」、Android「我的」右上角齿轮 */
@@ -18,6 +19,10 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
   const [proxyOpen, setProxyOpen] = useState(false);
   const [proxy, setProxy] = useState<ProxyState | null>(null);
   const [lineBase, setLineBase] = useState("");
+  const [downDir, setDownDir] = useState("");
+  const [downDirDraft, setDownDirDraft] = useState("");
+  const [savingDir, setSavingDir] = useState(false);
+  const [followOpen, setFollowOpen] = useState(false);
   const [checking, setChecking] = useState(false);
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
   const playbackLog = usePlaybackLog();
@@ -29,8 +34,13 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
   const readProxy = () => {
     api.proxyState().then(setProxy).catch(() => {});
   };
+  const readDir = () => {
+    api.downloadDefaultDir().then((d) => { setDownDir(d); setDownDirDraft(d); }).catch(() => {});
+  };
   useEffect(readLine, []);
   useEffect(readProxy, []);
+  useEffect(readDir, []);
+  useEffect(() => { localStorage.setItem("hg.download.dir", downDir); }, [downDir]);
   useEffect(() => { void initPlaybackLog(); }, []);
 
   const checkUpdate = async () => {
@@ -94,6 +104,47 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
               <Toggle on={muteOnStartup} onChange={setMuteOnStartup} label="启动时静音" />
             </div>
           </Section>
+
+          <Section title="下载">
+            <div className="px-3.5 py-3">
+              <div className="flex items-center gap-3">
+                <span className="w-8 h-8 rounded-full bg-s3 flex items-center justify-center text-primary"><IDownload size={16} /></span>
+                <div className="flex-1 min-w-0">
+                  <div className="text-[12.5px] text-on">默认下载目录</div>
+                  <div className="text-[10.5px] text-mut truncate">{downDir || "读取中…"}</div>
+                </div>
+              </div>
+              <div className="flex gap-2 mt-2.5">
+                <input value={downDirDraft} onChange={(e) => setDownDirDraft(e.target.value)}
+                  placeholder="留空 = 系统下载目录/HGhub"
+                  className="flex-1 min-w-0 h-9 px-3 rounded-(--r-ctl) bg-s4 text-[11.5px] text-on placeholder-mut outline-none focus:ring-2 focus:ring-[var(--p-primary)]" />
+                <button onClick={async () => {
+                  setSavingDir(true);
+                  try { setDownDir(await api.downloadDirSet(downDirDraft)); toast("默认目录已保存", "ok"); }
+                  catch (e) { toast((e as Error).message || "保存失败", "info"); }
+                  finally { setSavingDir(false); }
+                }} disabled={savingDir}
+                  className="h-9 px-3 rounded-(--r-ctl) bg-primary text-[11.5px] font-semibold text-on-primary pressable disabled:opacity-50">
+                  {savingDir ? "保存中…" : "保存"}
+                </button>
+              </div>
+              <button onClick={async () => {
+                setSavingDir(true);
+                try { const d = await api.downloadDirSet(""); setDownDir(d); setDownDirDraft(d); toast("已恢复默认目录", "ok"); }
+                catch { /* 忽略 */ }
+                finally { setSavingDir(false); }
+              }} className="text-[10.5px] text-primary pressable mt-2">用系统下载目录</button>
+            </div>
+            <button onClick={() => setFollowOpen((v) => !v)} className="w-full flex items-center gap-3 px-3.5 py-3 text-left pressable">
+              <span className="w-8 h-8 rounded-full bg-s3 flex items-center justify-center text-primary"><ISparkF size={16} /></span>
+              <div className="flex-1 min-w-0">
+                <div className="text-[12.5px] text-on">自动追更下载</div>
+                <div className="text-[10.5px] text-mut">扫描下载目录，补下连载剧集（名字含「完结」的会跳过）</div>
+              </div>
+              <IChevR size={15} className={`text-mut transition-transform ${followOpen ? "rotate-90" : ""}`} />
+            </button>
+          </Section>
+          {followOpen && <FollowPanel open={followOpen} dir={downDir} />}
 
           <Section title="本地数据">
             <div className="flex items-center gap-3 px-3.5 py-3">

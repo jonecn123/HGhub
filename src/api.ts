@@ -126,6 +126,13 @@ export const api = {
   downloadCancel: () => call<boolean>("download_cancel"),
   downloadFfmpeg: () => call<FfmpegInfo>("download_ffmpeg"),
   downloadDefaultDir: () => call<string>("download_default_dir"),
+  downloadDirSet: (dir: string) => call<string>("download_dir_set", { dir }),
+  /* 自动追更 */
+  followScan: (dir: string) => call<FollowScan>("follow_scan", { dir }),
+  followSearch: (q: string) => call<FollowSearch>("follow_search", { q }),
+  followSubAdd: (show: string, id: number, confirmed: boolean) =>
+    call<{ ok: boolean }>("follow_sub_add", { req: { show, id, confirmed } }),
+  followSubRemove: (show: string) => call<{ ok: boolean }>("follow_sub_remove", { show }),
   downloadReveal: (path: string) => call<void>("download_reveal", { path }),
 };
 
@@ -172,6 +179,15 @@ export type DownloadProgress = {
 };
 
 export type DownloadFile = { ep: number; path: string; bytes: number; container: string; note: string | null };
+
+/* ── 自动追更 ───────────────────────────────────────────── */
+export type FollowShow = {
+  show: string; dir: string; have: number[]; id: number;
+  confirmed: boolean; total: number; error: string | null;
+};
+export type FollowScan = { root: string; shows: FollowShow[]; skipped: string[] };
+export type FollowSearchItem = { id: number; title: string; cover?: string; episode_count?: number };
+export type FollowSearch = { items: FollowSearchItem[] };
 
 export type DownloadSummary = {
   ok: number;

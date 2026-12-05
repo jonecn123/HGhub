@@ -584,15 +584,49 @@ pub async fn download_ffmpeg() -> Result<Value, String> {
     Ok(json!({ "available": path.is_some(), "path": path }))
 }
 
-/// 默认保存目录：系统「下载」目录下的 HGhub。
+/// 用户在设置里指定的默认目录（落盘），未设置时返回空串。
+fn configured_dir(app: &AppHandle) -> String {
+    let Ok(dir) = app.path().app_data_dir() else { return String::new() };
+    let Ok(text) = std::fs::read_to_string(dir.join("download-dir.json")) else {
+        return String::new();
+    };
+    serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|v| v.get("dir").and_then(Value::as_str).map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// 默认保存目录：用户在设置里指定 > 系统「下载」目录下的 HGhub。
 #[tauri::command]
 pub async fn download_default_dir(app: AppHandle) -> Result<String, String> {
+    let saved = configured_dir(&app);
+    if !saved.is_empty() {
+        return Ok(saved);
+    }
     let dir = app
         .path()
         .download_dir()
         .or_else(|_| app.path().home_dir())
         .map_err(|e| e.to_string())?;
     Ok(dir.join("HGhub").to_string_lossy().to_string())
+}
+
+/// 设置默认下载目录；传空串恢复成系统「下载」目录下的 HGhub。
+#[tauri::command]
+pub async fn download_dir_set(app: AppHandle, dir: String) -> Result<String, String> {
+    let base = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("无法定位应用数据目录：{e}"))?;
+    std::fs::create_dir_all(&base).map_err(|e| format!("创建目录失败：{e}"))?;
+    let trimmed = dir.trim();
+    // 非空路径必须先能创建，避免用户填错盘符却在下载时才失败。
+    if !trimmed.is_empty() {
+        std::fs::create_dir_all(trimmed).map_err(|e| format!("目录不可用：{e}"))?;
+    }
+    std::fs::write(base.join("download-dir.json"), json!({ "dir": trimmed }).to_string())
+        .map_err(|e| format!("保存设置失败：{e}"))?;
+    download_default_dir(app).await
 }
 
 /// 在系统文件管理器里定位下载目录。

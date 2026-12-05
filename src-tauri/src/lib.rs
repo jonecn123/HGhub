@@ -1,5 +1,6 @@
 mod api;
 mod download;
+mod follow;
 mod lines;
 mod logging;
 #[cfg(target_os = "macos")]
@@ -173,7 +174,12 @@ pub fn run() {
             download::download_cancel,
             download::download_ffmpeg,
             download::download_default_dir,
+            download::download_dir_set,
             download::download_reveal,
+            follow::follow_scan,
+            follow::follow_search,
+            follow::follow_sub_add,
+            follow::follow_sub_remove,
             api::api_comments,
             api::api_comment_send,
             api::api_like,

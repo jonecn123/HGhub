@@ -7,6 +7,7 @@ import {
 } from "../api";
 import type { Episode } from "../types";
 import { useStore } from "../store";
+import { useDownloadHost } from "../downloadHost";
 import { Modal } from "./ui";
 import { ICheck, IChevronDown, IClose, IDownload, IExpand, ISparkF } from "../icons";
 
@@ -59,19 +60,16 @@ const NAMING_LABEL: { value: DownloadNaming; label: string; sample: string }[] =
  * 进度由 Rust 侧 `hg-download` 事件推上来（见 src-tauri/src/download.rs），
  * 这里只按 `phase` 归档，不自己轮询接口。
  */
-export function DownloadSheet({ open, onClose, videoId, title, episodes }: {
-  open: boolean;
-  onClose: () => void;
-  videoId: number;
-  title: string;
-  episodes: Episode[];
-}) {
+export function DownloadSheet() {
   const { toast } = useStore();
+  const { target, open, minimized, setOpen, setMinimized } = useDownloadHost();
+  const { videoId, title, episodes } = target;
+  const onClose = () => setOpen(false);
   const [prefs, setPrefs] = useState<Prefs>(readPrefs);
   const [scope, setScope] = useState<"all" | "range">("all");
   const [from, setFrom] = useState("1");
   const [to, setTo] = useState("1");
-  const [dir, setDir] = useState(() => localStorage.getItem(DIR_KEY) || "");
+  const [dir, setDirState] = useState(() => localStorage.getItem(DIR_KEY) || "");
   const [ffmpeg, setFfmpeg] = useState<FfmpegInfo | null>(null);
   const [running, setRunning] = useState(false);
   const [rows, setRows] = useState<Record<number, Row>>({});
@@ -80,10 +78,12 @@ export function DownloadSheet({ open, onClose, videoId, title, episodes }: {
   const [ranEps, setRanEps] = useState<number[]>([]);
   const [scan, setScan] = useState<DownloadScan | null>(null);
   const [scanning, setScanning] = useState(false);
-  /** 最小化后不卸载组件，只换成悬浮胶囊渲染：进度状态与事件监听都还在 */
-  const [minimized, setMinimized] = useState(false);
   const alive = useRef(true);
 
+  const saveDir = (value: string) => {
+    setDirState(value);
+    try { localStorage.setItem(DIR_KEY, value); } catch { /* 隐私模式下忽略 */ }
+  };
   const allEps = useMemo(() => episodes.map((e) => e.ep_num), [episodes]);
   const lo = Math.min(Number(from) || 1, Number(to) || 1);
   const hi = Math.max(Number(from) || 1, Number(to) || 1);
@@ -116,7 +116,7 @@ export function DownloadSheet({ open, onClose, videoId, title, episodes }: {
     }
     if (!dir) {
       api.downloadDefaultDir()
-        .then((d) => { if (alive.current && d) setDir(d); })
+        .then((d) => { if (alive.current && d) saveDir(d); })
         .catch(() => {});
     }
     api.downloadFfmpeg()
@@ -180,10 +180,6 @@ export function DownloadSheet({ open, onClose, videoId, title, episodes }: {
     try { localStorage.setItem(PREFS_KEY, JSON.stringify(next)); } catch { /* 隐私模式下忽略 */ }
   };
 
-  const saveDir = (value: string) => {
-    setDir(value);
-    try { localStorage.setItem(DIR_KEY, value); } catch { /* 同上 */ }
-  };
 
   const start = async () => {
     if (running || !picked.length) return;
@@ -237,7 +233,8 @@ export function DownloadSheet({ open, onClose, videoId, title, episodes }: {
     return hit ? Number(hit[0]) : null;
   }, [rows]);
 
-  /* ——— 最小化：换成右下角悬浮胶囊，组件不卸载，进度继续收 ——— */
+  /* ——— 最小化：换成右下角醒目胶囊，组件不卸载，进度继续收 ———
+     弹层挂在 App 根，所以切到任何页面胶囊都在，点一下就能展开。 */
   if (open && minimized) {
     const total = listEps.length;
     const overall = total ? Math.round((doneCount / total) * 100) : 0;
@@ -251,35 +248,33 @@ export function DownloadSheet({ open, onClose, videoId, title, episodes }: {
         ? `已下载 ${summary.ok} 集${summary.failed ? ` · 失败 ${summary.failed}` : ""}`
         : "批量下载";
     return (
-      <div className="absolute right-3 z-[56]" style={{ bottom: "calc(var(--sab, 16px) + 46px)" }}>
-        <div className="hg-chip-strong rounded-full elev-2 overflow-hidden">
-          <div className="flex items-center gap-1.5 pl-3 pr-1.5 h-10">
+      <div className="fixed right-3 z-[90]" style={{ bottom: "calc(var(--sab, 16px) + 52px)" }}>
+        <div className="hg-chip-strong rounded-(--r-md) elev-3 overflow-hidden shadow-2xl">
+          <div className="flex items-center gap-2 pl-3 pr-2 h-12">
             <button onClick={() => setMinimized(false)} aria-label="展开下载面板"
               className="flex items-center gap-2 min-w-0 pressable">
-              <IDownload size={14} className={finished ? "text-mint shrink-0" : "text-primary shrink-0"} />
-              <span className="text-[11.5px] font-semibold text-white whitespace-nowrap">{label}</span>
-              {running && <span className="text-[10px] text-white/60 tabular-nums whitespace-nowrap">{doneCount}/{total}</span>}
+              <IDownload size={16} className={finished ? "text-mint shrink-0" : "text-primary shrink-0"} />
+              <span className="flex flex-col items-start min-w-0">
+                <span className="text-[9.5px] text-white/55 leading-none">点击展开下载面板</span>
+                <span className="text-[12px] font-bold text-white whitespace-nowrap leading-tight mt-0.5">{label}</span>
+              </span>
+              {running && <span className="text-[10.5px] text-white/70 tabular-nums whitespace-nowrap">{doneCount}/{total}</span>}
             </button>
+            <IExpand size={14} className="text-white/50 shrink-0" />
             {running ? (
               <button onClick={cancel} aria-label="取消下载"
-                className="w-7 h-7 rounded-full bg-white/10 grid place-items-center text-white/70 pressable shrink-0">
-                <IClose size={12} />
+                className="w-7 h-7 rounded-full bg-white/15 grid place-items-center text-white/80 pressable shrink-0">
+                <IClose size={13} />
               </button>
             ) : (
-              <>
-                <button onClick={() => setMinimized(false)} aria-label="展开"
-                  className="w-7 h-7 rounded-full bg-white/10 grid place-items-center text-white/70 pressable shrink-0">
-                  <IExpand size={12} />
-                </button>
-                <button onClick={onClose} aria-label="关闭"
-                  className="w-7 h-7 rounded-full bg-white/10 grid place-items-center text-white/70 pressable shrink-0">
-                  <IClose size={12} />
-                </button>
-              </>
+              <button onClick={onClose} aria-label="关闭"
+                className="w-7 h-7 rounded-full bg-white/15 grid place-items-center text-white/80 pressable shrink-0">
+                <IClose size={13} />
+              </button>
             )}
           </div>
-          {running && (
-            <div className="h-[3px] bg-white/10">
+          {(running || !finished) && (
+            <div className="h-[4px] bg-white/15">
               <div className="h-full bg-primary transition-all duration-300" style={{ width: `${overall}%` }} />
             </div>
           )}

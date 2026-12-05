@@ -12,6 +12,8 @@ import Feed from "./components/Feed";
 import { PostsPage, PostDetail } from "./pages/Posts";
 import LoginModal from "./components/LoginModal";
 import { ToastHost } from "./components/ui";
+import { DownloadHost } from "./downloadHost";
+import { DownloadSheet } from "./components/DownloadSheet";
 import { DesktopRail, DesktopTitleBar } from "./components/DesktopChrome";
 import ResizeHandles from "./components/ResizeHandles";
 import { tracePlayback } from "./playbackDiagnostics";
@@ -276,12 +278,14 @@ export default function App() {
   }, []);
 
   return (
-    <>
+    <DownloadHost>
       {isMobile ? <MobileShell /> : <DesktopShell />}
       <LoginModal />
+      {/* 下载弹层挂在 App 根：最小化后的胶囊在任何页面都可见、可点开 */}
+      <DownloadSheet />
       <ToastHost />
       {/* 登录遮罩键盘处理占位 */}
       {loginOpen && <div className="hidden" onClick={() => setLoginOpen(false)} />}
-    </>
+    </DownloadHost>
   );
 }
